@@ -42,19 +42,20 @@ fn non_empty(name: &str) -> bool {
 /// True when stdin or /dev/tty is a terminal.
 pub fn interactive_tty() -> bool {
     use std::io::IsTerminal;
-    if std::io::stdin().is_terminal() {
-        return true;
-    }
+    let stdin_tty = std::io::stdin().is_terminal();
     #[cfg(unix)]
     {
-        std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open("/dev/tty")
-            .is_ok()
+        stdin_tty
+            || std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/tty")
+                .is_ok()
     }
     #[cfg(not(unix))]
-    false
+    {
+        stdin_tty
+    }
 }
 
 impl EnvFacts {
