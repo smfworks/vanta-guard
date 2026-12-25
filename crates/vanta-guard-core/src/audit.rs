@@ -223,6 +223,14 @@ pub fn parse_since(input: &str, now: DateTime<Utc>) -> Result<String, AuditError
     Ok(bound.to_rfc3339_opts(SecondsFormat::Millis, true))
 }
 
+/// Kill-switch state persisted in the guard_state table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedGuardState {
+    pub halted: bool,
+    pub reason: Option<String>,
+    pub updated_at: String,
+}
+
 /// Hash-chained audit log backed by SQLite in WAL mode.
 pub struct AuditLog {
     conn: Mutex<Connection>,
@@ -250,6 +258,12 @@ CREATE TABLE IF NOT EXISTS audit_head (
     id        INTEGER PRIMARY KEY CHECK (id = 1),
     last_seq  INTEGER NOT NULL,
     last_hash TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS guard_state (
+    id         INTEGER PRIMARY KEY CHECK (id = 1),
+    halted     INTEGER NOT NULL,
+    reason     TEXT,
+    updated_at TEXT NOT NULL
 );
 ";
 
@@ -347,6 +361,45 @@ impl AuditLog {
     pub fn journal_mode(&self) -> Result<String, AuditError> {
         let conn = self.lock()?;
         Ok(conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?)
+    }
+
+    /// Reads the persisted kill-switch state.
+    ///
+    /// Returns None when the state was never written. A stored row whose
+    /// halted column is neither 0 nor 1 is reported as halted (fail closed).
+    pub fn load_guard_state(&self) -> Result<Option<PersistedGuardState>, AuditError> {
+        let conn = self.lock()?;
+        let row = conn
+            .query_row(
+                "SELECT halted, reason, updated_at FROM guard_state WHERE id = 1",
+                [],
+                |r| {
+                    let halted: i64 = r.get(0)?;
+                    Ok(PersistedGuardState {
+                        halted: halted != 0,
+                        reason: r.get(1)?,
+                        updated_at: r.get(2)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Writes the persisted kill-switch state (single row, id = 1).
+    pub fn save_guard_state(
+        &self,
+        halted: bool,
+        reason: Option<&str>,
+        updated_at: &str,
+    ) -> Result<(), AuditError> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO guard_state (id, halted, reason, updated_at) VALUES (1, ?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET halted = excluded.halted, reason = excluded.reason, updated_at = excluded.updated_at",
+            params![i64::from(halted), reason, updated_at],
+        )?;
+        Ok(())
     }
 
     /// Appends an entry, linking it to the current head. Returns the stored row.

@@ -389,3 +389,347 @@ fn terminal_prompt_backend_answers_allow_and_deny_over_stdin() {
         .unwrap();
     assert!(out.status.success());
 }
+
+// ---------------------------------------------------------------------------
+// Slice 1: persisted kill switch, status formats, terminal timeout recovery.
+
+struct Restartable {
+    child: Child,
+    bind: String,
+    db: std::path::PathBuf,
+    _dir: tempfile::TempDir,
+}
+
+impl Restartable {
+    fn spawn_on(
+        db: std::path::PathBuf,
+        dir: tempfile::TempDir,
+        extra: &[&str],
+        stdin: Stdio,
+    ) -> Self {
+        let bind = format!("127.0.0.1:{}", free_port());
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_vanta-guard"));
+        cmd.arg("serve")
+            .arg("--bind")
+            .arg(&bind)
+            .arg("--audit-db")
+            .arg(&db)
+            .args(extra)
+            .env("VANTA_GUARD_TOKEN", TOKEN)
+            .env("VANTA_GUARD_PROMPT_INPUT", "stdin")
+            .stdin(stdin)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(unix)]
+        cmd.arg("--socket").arg(dir.path().join("guard.sock"));
+        let mut child = cmd.spawn().unwrap();
+        wait_ready(&mut child, &bind).unwrap();
+        Self {
+            child,
+            bind,
+            db,
+            _dir: dir,
+        }
+    }
+
+    fn new(extra: &[&str]) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("audit.db");
+        Self::spawn_on(db, dir, extra, Stdio::null())
+    }
+
+    fn stop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(self._dir.path().join("guard.sock"));
+    }
+
+    fn restart(&mut self, extra: &[&str]) {
+        self.stop();
+        // Give the OS a moment to release the old loopback port.
+        std::thread::sleep(Duration::from_millis(200));
+        let dir_path = self.db.parent().unwrap().to_path_buf();
+        let _ = dir_path;
+        let bind = format!("127.0.0.1:{}", free_port());
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_vanta-guard"));
+        cmd.arg("serve")
+            .arg("--bind")
+            .arg(&bind)
+            .arg("--audit-db")
+            .arg(&self.db)
+            .args(extra)
+            .env("VANTA_GUARD_TOKEN", TOKEN)
+            .env("VANTA_GUARD_PROMPT_INPUT", "stdin")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(unix)]
+        cmd.arg("--socket").arg(self._dir.path().join("guard.sock"));
+        let mut child = cmd.spawn().unwrap();
+        wait_ready(&mut child, &bind).unwrap();
+        self.child = child;
+        self.bind = bind;
+    }
+
+    fn rpc(&self, method: &str, params: Value) -> Value {
+        let req = json!({"jsonrpc": "2.0", "id": 3, "method": method, "params": params});
+        call_http(&self.bind, TOKEN, &req).unwrap()
+    }
+
+    fn cli(&self, args: &[&str]) -> std::process::Output {
+        Command::new(env!("CARGO_BIN_EXE_vanta-guard"))
+            .args(args)
+            .args(["--bind", &self.bind])
+            .env("VANTA_GUARD_TOKEN", TOKEN)
+            .output()
+            .unwrap()
+    }
+}
+
+impl Drop for Restartable {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn halt_survives_daemon_restart_until_resume() {
+    let mut d = Restartable::new(&[]);
+    let h = d.rpc("guard.halt", json!({"reason": "persist me"}));
+    assert_eq!(h["result"]["halted"], true, "{h}");
+
+    d.restart(&[]);
+    let s = d.rpc("guard.status", json!({}));
+    assert_eq!(s["result"]["halted"], true, "{s}");
+    assert_eq!(s["result"]["halt_reason"], "persist me");
+    assert_eq!(s["result"]["indicator"], "halted");
+    let r = d.rpc("guard.approve", approval("task-restart"));
+    assert_eq!(r["result"]["decision"], "ABORT_TASK", "{r}");
+    assert_eq!(r["result"]["via"], "halted");
+    let (_, body) = http_request(&d.bind, "GET", "/healthz", None, None).unwrap();
+    let hz: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(hz["halted"], true);
+    assert_eq!(hz["indicator"], "halted");
+
+    // A second restart while still halted stays halted.
+    d.restart(&[]);
+    let r = d.rpc("guard.approve", approval("task-restart"));
+    assert_eq!(r["result"]["via"], "halted", "{r}");
+
+    let res = d.rpc("guard.resume", json!({}));
+    assert_eq!(res["result"]["halted"], false, "{res}");
+    d.restart(&[]);
+    let s = d.rpc("guard.status", json!({}));
+    assert_eq!(s["result"]["halted"], false, "{s}");
+    let r = d.rpc("guard.approve", approval("task-restart"));
+    assert_eq!(r["result"]["decision"], "DENY", "{r}");
+    assert_eq!(r["result"]["via"], "fail_closed");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_vanta-guard"))
+        .args(["audit", "verify", "--audit-db"])
+        .arg(&d.db)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+}
+
+#[test]
+fn healthz_reports_pending_prompts_and_grants() {
+    let d = Restartable::new(&[]);
+    let (_, body) = http_request(&d.bind, "GET", "/healthz", None, None).unwrap();
+    let hz: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(hz["pending_prompts"], 0);
+    assert_eq!(hz["session_grants_count"], 0);
+    assert_eq!(hz["indicator"], "idle");
+    let s = d.rpc("guard.status", json!({}));
+    assert_eq!(s["result"]["session_grants_count"], 0);
+    assert_eq!(s["result"]["indicator"], "idle");
+}
+
+#[test]
+fn pending_prompt_shows_in_status_and_waybar() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("audit.db");
+    let mut d = Restartable::spawn_on(
+        db,
+        dir,
+        &["--prompt", "tui", "--timeout-secs", "8"],
+        Stdio::piped(),
+    );
+    let bind = d.bind.clone();
+    let h = std::thread::spawn(move || {
+        let req = json!({"jsonrpc": "2.0", "id": 1, "method": "guard.approve", "params": approval("task-pending")});
+        call_http(&bind, TOKEN, &req).unwrap()
+    });
+    let start = Instant::now();
+    loop {
+        let s = d.rpc("guard.status", json!({}));
+        if s["result"]["pending_prompts"] == 1 {
+            assert_eq!(s["result"]["indicator"], "pending");
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "prompt never became pending: {s}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let (_, body) = http_request(&d.bind, "GET", "/healthz", None, None).unwrap();
+    let hz: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(hz["pending_prompts"], 1);
+    assert_eq!(hz["indicator"], "pending");
+
+    let out = d.cli(&["status", "--format", "waybar"]);
+    assert!(out.status.success());
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["class"], "pending");
+    assert_eq!(v["text"], "GUARD PENDING (1)");
+    let out = d.cli(&["status", "--format", "polybar"]);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "GUARD PENDING (1)"
+    );
+
+    d.child.stdin.as_mut().unwrap().write_all(b"d\n").unwrap();
+    let r = h.join().unwrap();
+    assert_eq!(r["result"]["decision"], "DENY", "{r}");
+}
+
+#[test]
+fn status_formats_idle_halted_and_unreachable() {
+    let d = Restartable::new(&[]);
+    let out = d.cli(&["status", "--format", "waybar"]);
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(text.lines().count(), 1);
+    let v: Value = serde_json::from_str(text.trim()).unwrap();
+    assert_eq!(v["class"], "idle");
+    let out = d.cli(&["status", "--format", "polybar"]);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "GUARD OK");
+    let out = d.cli(&["status", "--format", "text"]);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("GUARD OK"));
+    let out = d.cli(&["status"]);
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["halted"], false);
+
+    d.rpc("guard.halt", json!({"reason": "bar test"}));
+    let out = d.cli(&["status", "--format", "waybar"]);
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["class"], "halted");
+    assert_eq!(v["text"], "GUARD HALTED");
+    assert!(v["tooltip"].as_str().unwrap().contains("bar test"));
+    let out = d.cli(&["status", "--format", "polybar"]);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "GUARD HALTED");
+
+    // Unreachable daemon: Waybar and Polybar still exit 0.
+    let dead = format!("127.0.0.1:{}", free_port());
+    let out = Command::new(env!("CARGO_BIN_EXE_vanta-guard"))
+        .args(["status", "--format", "waybar", "--bind", &dead])
+        .env_remove("VANTA_GUARD_TOKEN")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["class"], "unreachable");
+    let out = Command::new(env!("CARGO_BIN_EXE_vanta-guard"))
+        .args(["status", "--format", "polybar", "--bind", &dead])
+        .env_remove("VANTA_GUARD_TOKEN")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "GUARD OFF");
+    let out = Command::new(env!("CARGO_BIN_EXE_vanta-guard"))
+        .args(["status", "--bind", &dead])
+        .env_remove("VANTA_GUARD_TOKEN")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+}
+
+#[test]
+fn terminal_prompt_recovers_after_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("audit.db");
+    let mut d = Restartable::spawn_on(
+        db,
+        dir,
+        &["--prompt", "tui", "--timeout-secs", "2"],
+        Stdio::piped(),
+    );
+    let mut stdin = d.child.stdin.take().unwrap();
+
+    // Prompt 1: nobody answers, so it times out and is denied.
+    let r = d.rpc("guard.approve", approval("task-timeout-1"));
+    assert_eq!(r["result"]["decision"], "DENY", "{r}");
+    assert_eq!(r["result"]["via"], "timeout", "{r}");
+
+    // A late answer typed after the timeout must not approve the next request.
+    stdin.write_all(b"o\n").unwrap();
+    stdin.flush().unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+
+    // Prompt 2: must reach the terminal again (no wedged reader) and accept fresh input.
+    let bind = d.bind.clone();
+    let h = std::thread::spawn(move || {
+        let req = json!({"jsonrpc": "2.0", "id": 1, "method": "guard.approve", "params": approval("task-timeout-2")});
+        call_http(&bind, TOKEN, &req).unwrap()
+    });
+    std::thread::sleep(Duration::from_millis(600));
+    stdin.write_all(b"s\n").unwrap();
+    stdin.flush().unwrap();
+    let r = h.join().unwrap();
+    assert_eq!(r["result"]["decision"], "ALLOW_SESSION", "{r}");
+    assert_eq!(r["result"]["via"], "prompt", "{r}");
+
+    // Prompt 3 times out again, and prompt 4 still works.
+    let r = d.rpc("guard.approve", approval("task-timeout-3"));
+    assert_eq!(r["result"]["via"], "timeout", "{r}");
+    let bind = d.bind.clone();
+    let h = std::thread::spawn(move || {
+        let req = json!({"jsonrpc": "2.0", "id": 1, "method": "guard.approve", "params": approval("task-timeout-4")});
+        call_http(&bind, TOKEN, &req).unwrap()
+    });
+    std::thread::sleep(Duration::from_millis(600));
+    stdin.write_all(b"o\n").unwrap();
+    stdin.flush().unwrap();
+    let r = h.join().unwrap();
+    assert_eq!(r["result"]["decision"], "ALLOW_ONCE", "{r}");
+}
+
+#[test]
+fn doctor_reports_display_environment_and_backends() {
+    let out = Command::new(env!("CARGO_BIN_EXE_vanta-guard"))
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let env = v["display_env"].as_str().unwrap();
+    assert!(["wayland", "x11", "headless"].contains(&env), "{v}");
+    let backends: Vec<&str> = v["prompt_backends_available"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b.as_str().unwrap())
+        .collect();
+    assert!(backends.contains(&"auto-deny"));
+    assert!(backends.contains(&"auto"));
+    assert!(v["prompt_auto_selects"].is_string());
+}
+
+#[test]
+fn serve_accepts_overlay_and_auto_prompt_modes() {
+    for mode in ["overlay", "auto"] {
+        let d = Restartable::new(&["--prompt", mode]);
+        let s = d.rpc("guard.status", json!({}));
+        let backend = s["result"]["prompt_backend"].as_str().unwrap().to_string();
+        assert!(
+            ["overlay-wayland", "overlay-x11", "terminal", "auto-deny"].contains(&backend.as_str()),
+            "{mode}: {backend}"
+        );
+        if mode == "overlay" {
+            assert_ne!(backend, "terminal");
+        }
+    }
+}

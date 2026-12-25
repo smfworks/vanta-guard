@@ -207,6 +207,9 @@ impl HttpServer {
             ("GET", "/healthz") => {
                 let halted = self.engine.is_halted();
                 let entries = self.engine.audit().count().unwrap_or(-1);
+                let status = self.engine.status().ok();
+                let pending = status.as_ref().map(|s| s.pending_prompts).unwrap_or(0);
+                let grants = status.as_ref().map(|s| s.session_grants_count).unwrap_or(0);
                 write_response(
                     stream,
                     200,
@@ -217,6 +220,9 @@ impl HttpServer {
                         "version": env!("CARGO_PKG_VERSION"),
                         "halted": halted,
                         "audit_entries": entries,
+                        "pending_prompts": pending,
+                        "session_grants_count": grants,
+                        "indicator": crate::engine::indicator_for(halted, pending),
                     }),
                     "",
                 )

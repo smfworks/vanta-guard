@@ -5,6 +5,7 @@ pub mod audit;
 pub mod client;
 pub mod engine;
 pub mod http;
+pub mod overlay;
 pub mod paths;
 pub mod prompt;
 pub mod protocol;
@@ -13,7 +14,8 @@ pub mod rpc;
 pub mod uds;
 
 pub use audit::{
-    AuditEntry, AuditLog, AuditQuery, EventType, GENESIS_HASH, NewEntry, VerifyReport,
+    AuditEntry, AuditLog, AuditQuery, EventType, GENESIS_HASH, NewEntry, PersistedGuardState,
+    VerifyReport,
 };
 pub use engine::{GuardConfig, GuardEngine, GuardError, HaltState, StatusReport};
 pub use prompt::{

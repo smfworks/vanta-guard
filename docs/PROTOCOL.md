@@ -19,10 +19,10 @@ Requests and responses use JSON-RPC 2.0:
 `GET /healthz` returns:
 
 ```json
-{"status": "ok", "protocol": "vanta.guard/v1", "version": "0.1.0", "halted": false, "audit_entries": 0}
+{"status": "ok", "protocol": "vanta.guard/v1", "version": "0.1.0", "halted": false, "audit_entries": 0, "pending_prompts": 0, "session_grants_count": 0, "indicator": "idle"}
 ```
 
-`status` is `halted` while the kill switch is engaged.
+`status` is `halted` while the kill switch is engaged. `indicator` is `halted`, `pending` (at least one prompt is waiting for a human), or `idle`.
 
 ## Approval request
 
@@ -91,7 +91,7 @@ A session grant match returns `decision: "ALLOW_SESSION"` with `via: "session_gr
 | Method | Params | Result |
 | --- | --- | --- |
 | `guard.doctor` | none | Platform, bind, socket, audit database, backend, audit validity |
-| `guard.status` | none | Halt state, backend, timeout, pending prompts, session grants, audit counts |
+| `guard.status` | none | Halt state, backend, timeout, pending prompts, session grants and their count, `indicator`, audit counts |
 | `guard.approve` | approval request | Approval response |
 | `guard.halt` | `reason` (optional) | Halt state |
 | `guard.resume` | `reason` (optional) | Halt state |
@@ -111,3 +111,13 @@ Each row has `seq`, `timestamp`, `event_type`, `request_id`, `task_id`, `addon`,
 `event_type` is one of `approval_request`, `decision`, `halt`, `resume`, `session_grant`, `session_clear`, `tool_outcome`.
 
 `entry_hash = SHA-256(canonical_json({seq, timestamp, event_type, request_id, task_id, addon, tool, risk, decision, payload_json, prev_hash}))`, with object keys sorted. The first entry's `prev_hash` is 64 zeroes.
+
+## Kill switch persistence
+
+The kill switch state is stored in the `guard_state` table of the audit database. While halted, every `guard.approve` returns `ABORT_TASK` with `via: "halted"`, including after the daemon restarts, until `guard.resume` is called.
+
+## Status bar formats
+
+`vanta-guard status --format waybar` prints one JSON line with `text`, `tooltip`, and `class` (`idle`, `pending`, `halted`, or `unreachable`). It exits 0 when the daemon is unreachable and reports `class: "unreachable"`.
+
+`vanta-guard status --format polybar` prints `GUARD OK`, `GUARD PENDING (N)`, `GUARD HALTED`, or `GUARD OFF`, and exits 0 when the daemon is unreachable.

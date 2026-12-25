@@ -35,6 +35,22 @@ enum PromptMode {
     AutoDeny,
     /// Ask on the controlling terminal (/dev/tty) or stdin/stdout.
     Tui,
+    /// Show the native Linux overlay (Wayland layer shell, then X11); auto-deny if neither opens.
+    Overlay,
+    /// Pick the best available backend: overlay on a Linux desktop, else terminal, else auto-deny.
+    Auto,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum, PartialEq, Eq)]
+enum StatusFormat {
+    /// Pretty JSON (default).
+    Json,
+    /// Short human-readable lines.
+    Text,
+    /// Single-line JSON for a Waybar custom module.
+    Waybar,
+    /// Single-line text for Polybar.
+    Polybar,
 }
 
 #[derive(clap::Args, Debug, Clone)]
@@ -103,6 +119,9 @@ enum Command {
     Status {
         #[command(flatten)]
         target: DaemonTarget,
+        /// Output format.
+        #[arg(long, value_enum, default_value_t = StatusFormat::Json)]
+        format: StatusFormat,
     },
     /// Clear session grants on the running daemon.
     SessionClear {
@@ -234,6 +253,15 @@ fn doctor(
     #[cfg(not(unix))]
     let socket_supported = false;
 
+    let facts = vanta_guard_core::overlay::EnvFacts::detect();
+    let display_env = facts.display_env();
+    let backends = vanta_guard_core::overlay::available_backends(&facts);
+    let planned = vanta_guard_core::overlay::planned_auto_backend(&facts);
+    let persisted_halt = AuditLog::open(&db)
+        .ok()
+        .and_then(|l| l.load_guard_state().ok().flatten())
+        .map(|s| s.halted);
+
     let report = json!({
         "protocol": PROTOCOL,
         "version": env!("CARGO_PKG_VERSION"),
@@ -252,6 +280,14 @@ fn doctor(
         "audit_valid": valid,
         "daemon_running": daemon.is_some(),
         "daemon_health": daemon,
+        "display_env": display_env.as_str(),
+        "wayland_display": facts.wayland_display,
+        "x11_display": facts.x11_display,
+        "ssh_session": facts.ssh,
+        "interactive_tty": facts.interactive_tty,
+        "prompt_backends_available": backends,
+        "prompt_auto_selects": planned,
+        "persisted_halted": persisted_halt,
     });
     if as_json {
         print_json(&report);
@@ -299,6 +335,15 @@ fn doctor(
                 "not reachable on loopback"
             }
         );
+        println!("display:         {}", display_env.as_str());
+        println!("prompt backends: {}", backends.join(", "));
+        println!("--prompt auto:   {planned}");
+        if let Some(h) = persisted_halt {
+            println!(
+                "persisted halt:  {}",
+                if h { "halted" } else { "not halted" }
+            );
+        }
     }
     if bind_ok.is_err() || !valid {
         ExitCode::from(1)
@@ -364,6 +409,20 @@ fn serve(
     let backend: Arc<dyn PromptBackend> = match prompt {
         PromptMode::AutoDeny => Arc::new(AutoDenyBackend),
         PromptMode::Tui => Arc::new(TerminalPromptBackend::new()),
+        PromptMode::Overlay => {
+            let facts = vanta_guard_core::overlay::EnvFacts::detect();
+            let b = vanta_guard_core::overlay::select_overlay(&facts);
+            if b.name() == "auto-deny" {
+                eprintln!(
+                    "vanta-guard: warning: --prompt overlay requested but no overlay could be opened; using auto-deny"
+                );
+            }
+            b
+        }
+        PromptMode::Auto => {
+            let facts = vanta_guard_core::overlay::EnvFacts::detect();
+            vanta_guard_core::overlay::select_auto(&facts)
+        }
     };
     let engine = Arc::new(GuardEngine::new(
         Arc::clone(&audit),
@@ -434,6 +493,150 @@ fn serve(
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => fail(e),
+    }
+}
+
+/// Status bar state derived from a daemon status response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BarState {
+    Idle,
+    Pending(u64),
+    Halted,
+    Unreachable,
+}
+
+fn bar_state(status: Option<&Value>) -> BarState {
+    let Some(s) = status else {
+        return BarState::Unreachable;
+    };
+    if s.get("halted").and_then(Value::as_bool).unwrap_or(false) {
+        return BarState::Halted;
+    }
+    let pending = s
+        .get("pending_prompts")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if pending > 0 {
+        BarState::Pending(pending)
+    } else {
+        BarState::Idle
+    }
+}
+
+fn waybar_json(state: &BarState, status: Option<&Value>) -> String {
+    let grants = status
+        .and_then(|s| s.get("session_grants_count"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let backend = status
+        .and_then(|s| s.get("prompt_backend"))
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let (text, tooltip, class) = match state {
+        BarState::Idle => (
+            "GUARD".to_string(),
+            format!("Vanta Guard: idle, {grants} session grant(s), prompt backend {backend}"),
+            "idle",
+        ),
+        BarState::Pending(n) => (
+            format!("GUARD PENDING ({n})"),
+            format!("Vanta Guard: {n} approval prompt(s) waiting, {grants} session grant(s)"),
+            "pending",
+        ),
+        BarState::Halted => {
+            let reason = status
+                .and_then(|s| s.get("halt_reason"))
+                .and_then(Value::as_str)
+                .unwrap_or("halted");
+            (
+                "GUARD HALTED".to_string(),
+                format!("Vanta Guard: kill switch engaged ({reason})"),
+                "halted",
+            )
+        }
+        BarState::Unreachable => (
+            "GUARD OFF".to_string(),
+            "Vanta Guard: daemon not reachable".to_string(),
+            "unreachable",
+        ),
+    };
+    json!({"text": text, "tooltip": tooltip, "class": class}).to_string()
+}
+
+fn polybar_text(state: &BarState) -> String {
+    match state {
+        BarState::Idle => "GUARD OK".to_string(),
+        BarState::Pending(n) => format!("GUARD PENDING ({n})"),
+        BarState::Halted => "GUARD HALTED".to_string(),
+        BarState::Unreachable => "GUARD OFF".to_string(),
+    }
+}
+
+fn status_cmd(target: &DaemonTarget, format: StatusFormat) -> ExitCode {
+    let result = rpc(target, "guard.status", json!({}));
+    match format {
+        StatusFormat::Json => match result {
+            Ok(v) => {
+                print_json(&v);
+                ExitCode::SUCCESS
+            }
+            Err(e) => fail(e),
+        },
+        StatusFormat::Text => match result {
+            Ok(v) => {
+                let state = bar_state(Some(&v));
+                println!("state:           {}", polybar_text(&state));
+                println!(
+                    "halted:          {}",
+                    v.get("halted").and_then(Value::as_bool).unwrap_or(false)
+                );
+                if let Some(r) = v.get("halt_reason").and_then(Value::as_str) {
+                    println!("halt reason:     {r}");
+                }
+                println!(
+                    "pending prompts: {}",
+                    v.get("pending_prompts")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                );
+                println!(
+                    "session grants:  {}",
+                    v.get("session_grants_count")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                );
+                println!(
+                    "prompt backend:  {}",
+                    v.get("prompt_backend")
+                        .and_then(Value::as_str)
+                        .unwrap_or("?")
+                );
+                println!(
+                    "audit:           {} entries, chain {}",
+                    v.get("audit_entries").and_then(Value::as_i64).unwrap_or(-1),
+                    if v.get("audit_valid")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                    {
+                        "valid"
+                    } else {
+                        "INVALID"
+                    }
+                );
+                ExitCode::SUCCESS
+            }
+            Err(e) => fail(e),
+        },
+        StatusFormat::Waybar => {
+            let v = result.ok();
+            println!("{}", waybar_json(&bar_state(v.as_ref()), v.as_ref()));
+            ExitCode::SUCCESS
+        }
+        StatusFormat::Polybar => {
+            let v = result.ok();
+            println!("{}", polybar_text(&bar_state(v.as_ref())));
+            ExitCode::SUCCESS
+        }
     }
 }
 
@@ -563,13 +766,7 @@ fn main() -> ExitCode {
                 Err(e) => fail(e),
             }
         }
-        Command::Status { target } => match rpc(&target, "guard.status", json!({})) {
-            Ok(v) => {
-                print_json(&v);
-                ExitCode::SUCCESS
-            }
-            Err(e) => fail(e),
-        },
+        Command::Status { target, format } => status_cmd(&target, format),
         Command::SessionClear { target, task } => {
             match rpc(&target, "guard.session.clear", json!({"task_id": task})) {
                 Ok(v) => {
@@ -594,5 +791,55 @@ fn main() -> ExitCode {
             println!("vanta-guard {} ({PROTOCOL})", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
+    }
+}
+
+#[cfg(test)]
+mod status_format_tests {
+    use super::*;
+
+    #[test]
+    fn bar_states() {
+        assert_eq!(bar_state(None), BarState::Unreachable);
+        assert_eq!(
+            bar_state(Some(&json!({"halted": false, "pending_prompts": 0}))),
+            BarState::Idle
+        );
+        assert_eq!(
+            bar_state(Some(&json!({"halted": false, "pending_prompts": 2}))),
+            BarState::Pending(2)
+        );
+        assert_eq!(
+            bar_state(Some(&json!({"halted": true, "pending_prompts": 2}))),
+            BarState::Halted
+        );
+    }
+
+    #[test]
+    fn waybar_output_is_single_line_json_with_class() {
+        for (state, class) in [
+            (BarState::Idle, "idle"),
+            (BarState::Pending(3), "pending"),
+            (BarState::Halted, "halted"),
+            (BarState::Unreachable, "unreachable"),
+        ] {
+            let out = waybar_json(&state, None);
+            assert!(!out.contains('\n'));
+            let v: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(v["class"], class);
+            assert!(v["text"].is_string() && v["tooltip"].is_string());
+        }
+        assert_eq!(
+            serde_json::from_str::<Value>(&waybar_json(&BarState::Pending(3), None)).unwrap()["text"],
+            "GUARD PENDING (3)"
+        );
+    }
+
+    #[test]
+    fn polybar_output() {
+        assert_eq!(polybar_text(&BarState::Idle), "GUARD OK");
+        assert_eq!(polybar_text(&BarState::Pending(1)), "GUARD PENDING (1)");
+        assert_eq!(polybar_text(&BarState::Halted), "GUARD HALTED");
+        assert_eq!(polybar_text(&BarState::Unreachable), "GUARD OFF");
     }
 }

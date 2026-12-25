@@ -14,6 +14,8 @@
                  │   └─ PromptBackend                           │
                  │        ├─ AutoDenyBackend (default)          │
                  │        ├─ TerminalPromptBackend              │
+                 │        ├─ WaylandOverlayBackend (Linux)      │
+                 │        ├─ X11OverlayBackend (Linux)          │
                  │        └─ MockPromptBackend (tests)          │
                  │                                              │
                  │ AuditLog (audit.rs): SQLite WAL, SHA-256     │
@@ -37,7 +39,9 @@ A late answer that arrives after a timeout or halt is ignored and never turns in
 
 ## Kill switch
 
-`halt` sets the halted flag, records the reason and time, revokes every session grant, wakes waiting prompts, and logs a `halt` entry. `resume` clears the flag and logs `resume`. Grants are not restored.
+`halt` writes the halted state to the `guard_state` table (`halted`, `reason`, `updated_at`), sets the halted flag, records the reason and time, revokes every session grant, wakes waiting prompts, signals open prompt backends to close, and logs a `halt` entry. `resume` writes the released state first, then clears the flag and logs `resume`. If the release cannot be written, the guard stays halted. Grants are not restored.
+
+When the engine starts, it reads `guard_state`. If the stored state is halted, the daemon starts halted, so a restart does not release the kill switch. If the stored state cannot be read, the daemon starts halted (fail closed).
 
 ## Audit chain
 
@@ -61,3 +65,25 @@ Each connection runs on its own thread. The audit log serializes writes through 
 - Loopback HTTP works on Linux, macOS, and Windows.
 - The Unix socket transport is compiled only on Unix (`#[cfg(unix)]`).
 - The terminal prompt uses `/dev/tty` on Unix when it can be opened, and stdin/stderr otherwise.
+- On Unix the terminal prompt reads its input descriptor directly with `poll(2)`, waking every 50 ms to check the deadline and the halt signal. No reader thread is left blocked after a timeout, so the next prompt works. On Windows a single long-lived reader thread feeds a channel, which avoids the same problem.
+- Before each terminal prompt, input that arrived while no prompt was open is discarded, so a late answer to a timed-out prompt cannot answer the next request.
+
+## Overlay
+
+The overlay module has three parts:
+
+- `overlay::render`: platform-independent layout, the 5x7 bitmap font, key mapping, and software rendering into a 32-bit pixel buffer. Built and tested on all three operating systems.
+- `overlay::wayland` (Linux): connects with `wayland-client`, binds `zwlr_layer_shell_v1`, and creates a centered overlay-layer surface with exclusive keyboard interactivity. Frames are drawn into shared memory (`memfd`) and attached as `wl_shm` ARGB8888 buffers. Key events arrive as evdev codes.
+- `overlay::x11` (Linux): connects with `x11rb`, creates a centered override-redirect window, grabs the keyboard, and draws with `PutImage`. Keys are mapped through the server keyboard mapping.
+
+Both backends poll for events in short slices and close on a decision, the deadline, or a halt. If the overlay cannot be opened, the backend reports unavailable and the request is denied.
+
+Backend selection for `--prompt auto`:
+
+| Environment | Choice |
+| --- | --- |
+| Linux, `WAYLAND_DISPLAY` set | Wayland layer-shell overlay; if it cannot connect and `DISPLAY` is set, X11 overlay; then terminal if a terminal is available; else auto-deny |
+| Linux, only `DISPLAY` set | X11 overlay; then terminal; else auto-deny |
+| SSH session, headless, macOS, Windows | Terminal if a terminal is available; else auto-deny |
+
+`--prompt overlay` tries the Wayland overlay, then the X11 overlay, and otherwise uses auto-deny.

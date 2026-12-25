@@ -26,6 +26,17 @@ pub enum GuardError {
     Poisoned,
 }
 
+/// Status indicator name for the current halt and pending state.
+pub fn indicator_for(halted: bool, pending_prompts: usize) -> &'static str {
+    if halted {
+        "halted"
+    } else if pending_prompts > 0 {
+        "pending"
+    } else {
+        "idle"
+    }
+}
+
 /// Engine configuration.
 #[derive(Debug, Clone)]
 pub struct GuardConfig {
@@ -79,7 +90,10 @@ pub struct StatusReport {
     pub prompt_backend: String,
     pub timeout_secs: u64,
     pub pending_prompts: usize,
+    pub session_grants_count: usize,
     pub session_grants: Vec<SessionGrantInfo>,
+    /// One of halted, pending, or idle.
+    pub indicator: String,
     pub audit_entries: i64,
     pub audit_valid: bool,
 }
@@ -127,12 +141,15 @@ impl Drop for PendingGuard<'_> {
 }
 
 impl GuardEngine {
+    /// Creates an engine and restores the persisted kill-switch state.
+    ///
+    /// If the persisted state cannot be read, the engine starts halted (fail closed).
     pub fn new(audit: Arc<AuditLog>, backend: Arc<dyn PromptBackend>, config: GuardConfig) -> Self {
         let config = GuardConfig {
             timeout_secs: clamp_timeout_secs(config.timeout_secs),
             session_ttl: config.session_ttl,
         };
-        Self {
+        let engine = Self {
             audit,
             backend,
             config,
@@ -142,6 +159,31 @@ impl GuardEngine {
             grants: Mutex::new(HashMap::new()),
             halt_signal: (Mutex::new(0), Condvar::new()),
             pending: AtomicUsize::new(0),
+        };
+        engine.restore_halt_state();
+        engine
+    }
+
+    /// Restores the kill switch from the persisted guard state table.
+    fn restore_halt_state(&self) {
+        match self.audit.load_guard_state() {
+            Ok(Some(state)) if state.halted => {
+                self.halted.store(true, Ordering::SeqCst);
+                if let Ok(mut info) = self.halt_info.write() {
+                    *info = (state.reason, Some(state.updated_at));
+                }
+            }
+            Ok(_) => {}
+            Err(_) => {
+                // Unreadable state: stay halted until an operator runs resume.
+                self.halted.store(true, Ordering::SeqCst);
+                if let Ok(mut info) = self.halt_info.write() {
+                    *info = (
+                        Some("persisted kill-switch state could not be read".to_string()),
+                        Some(crate::audit::now_rfc3339()),
+                    );
+                }
+            }
         }
     }
 
@@ -344,9 +386,11 @@ impl GuardEngine {
         let (tx, rx) = std::sync::mpsc::channel();
         let backend = Arc::clone(&self.backend);
         let owned = req.clone();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancelled);
         std::thread::spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                backend.prompt(&owned, timeout)
+                backend.prompt_until(&owned, timeout, &|| worker_cancel.load(Ordering::SeqCst))
             }))
             .unwrap_or_else(|_| PromptOutcome::Unavailable("prompt backend panicked".to_string()));
             let _ = tx.send(result);
@@ -364,10 +408,12 @@ impl GuardEngine {
                 return Some(outcome);
             }
             if self.is_halted() {
+                cancelled.store(true, Ordering::SeqCst);
                 return None;
             }
             let now = Instant::now();
             if now >= deadline {
+                cancelled.store(true, Ordering::SeqCst);
                 return None;
             }
             let slice = (deadline - now).min(Duration::from_millis(50));
@@ -380,6 +426,11 @@ impl GuardEngine {
     pub fn halt(&self, reason: Option<String>) -> Result<HaltState, GuardError> {
         let reason = clean_reason(reason, "halted by operator");
         let since = crate::audit::now_rfc3339();
+        // Persist first so a crash right after halt still restarts halted.
+        let persisted = self
+            .audit
+            .save_guard_state(true, Some(&reason), &since)
+            .map_err(GuardError::from);
         let already = self.halted.swap(true, Ordering::SeqCst);
         {
             let mut info = self.halt_info.write().map_err(|_| GuardError::Poisoned)?;
@@ -403,11 +454,15 @@ impl GuardEngine {
         let mut e = NewEntry::new(EventType::Halt);
         e.payload = json!({"reason": reason, "already_halted": already, "revoked_grants": revoked});
         self.audit.append(&e)?;
+        persisted?;
         self.halt_state()
     }
 
     /// Releases the kill switch. Session grants are not restored.
     pub fn resume(&self, reason: Option<String>) -> Result<HaltState, GuardError> {
+        // Persist the release before clearing memory; if it fails, stay halted.
+        let at = crate::audit::now_rfc3339();
+        self.audit.save_guard_state(false, None, &at)?;
         let was_halted = self.halted.swap(false, Ordering::SeqCst);
         if was_halted {
             let mut info = self.halt_info.write().map_err(|_| GuardError::Poisoned)?;
@@ -478,6 +533,8 @@ impl GuardEngine {
     pub fn status(&self) -> Result<StatusReport, GuardError> {
         let halt = self.halt_state()?;
         let verify = self.audit.verify()?;
+        let pending_prompts = self.pending.load(Ordering::SeqCst);
+        let session_grants = self.session_grants()?;
         Ok(StatusReport {
             protocol: PROTOCOL.to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -486,8 +543,10 @@ impl GuardEngine {
             halted_since: halt.since,
             prompt_backend: self.backend.name().to_string(),
             timeout_secs: self.config.timeout_secs,
-            pending_prompts: self.pending.load(Ordering::SeqCst),
-            session_grants: self.session_grants()?,
+            pending_prompts,
+            session_grants_count: session_grants.len(),
+            session_grants,
+            indicator: indicator_for(halt.halted, pending_prompts).to_string(),
             audit_entries: self.audit.count()?,
             audit_valid: verify.valid,
         })
