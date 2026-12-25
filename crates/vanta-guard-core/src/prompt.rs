@@ -141,18 +141,20 @@ impl Default for TerminalPromptBackend {
 impl TerminalPromptBackend {
     pub fn new() -> Self {
         #[cfg(unix)]
-        let forced_stdin = std::env::var("VANTA_GUARD_PROMPT_INPUT")
-            .is_ok_and(|v| v.eq_ignore_ascii_case("stdin"));
-        let source = if !forced_stdin
-            && std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open("/dev/tty")
-                .is_ok()
-        {
-            InputSource::Tty
-        } else {
-            InputSource::Stdin
+        let source = {
+            let forced_stdin = std::env::var("VANTA_GUARD_PROMPT_INPUT")
+                .is_ok_and(|v| v.eq_ignore_ascii_case("stdin"));
+            if !forced_stdin
+                && std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open("/dev/tty")
+                    .is_ok()
+            {
+                InputSource::Tty
+            } else {
+                InputSource::Stdin
+            }
         };
         #[cfg(not(unix))]
         let source = InputSource::Stdin;
