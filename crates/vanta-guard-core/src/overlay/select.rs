@@ -47,15 +47,13 @@ pub fn interactive_tty() -> bool {
     }
     #[cfg(unix)]
     {
-        if std::fs::OpenOptions::new()
+        std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open("/dev/tty")
             .is_ok()
-        {
-            return true;
-        }
     }
+    #[cfg(not(unix))]
     false
 }
 
