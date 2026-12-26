@@ -5,7 +5,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -69,8 +69,50 @@ enum ParseError {
     Io,
 }
 
+const MAX_CONNECTIONS: usize = 64;
+
+// Only the accept loop acquires slots. Workers release them on drop.
+fn acquire_slot(slots: &Arc<()>) -> Option<Arc<()>> {
+    (Arc::strong_count(slots) <= MAX_CONNECTIONS).then(|| slots.clone())
+}
+
+struct RequestReader<'a> {
+    stream: &'a mut TcpStream,
+    deadline: Instant,
+}
+
+fn remaining_time(deadline: Instant) -> io::Result<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or(io::ErrorKind::TimedOut.into())
+}
+
+impl Read for RequestReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let remaining = remaining_time(self.deadline)?;
+        self.stream.set_read_timeout(Some(remaining))?;
+        let n = self.stream.read(buf)?;
+        if Instant::now() >= self.deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        Ok(n)
+    }
+}
+
+pub fn valid_token(token: &str) -> bool {
+    token.len() >= 16 && token.bytes().all(|b| b.is_ascii_graphic())
+}
+
 fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, ParseError> {
-    let mut reader = BufReader::new(stream);
+    parse_request(RequestReader {
+        stream,
+        deadline: Instant::now() + Duration::from_secs(30),
+    })
+}
+
+fn parse_request(input: impl Read) -> Result<HttpRequest, ParseError> {
+    let mut reader = BufReader::new(input).take((MAX_HEADER_BYTES + 1) as u64);
     let mut total = 0usize;
     let mut line = String::new();
     let n = reader.read_line(&mut line).map_err(|_| ParseError::Io)?;
@@ -78,6 +120,9 @@ fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, ParseError> {
         return Err(ParseError::Eof);
     }
     total += n;
+    if total > MAX_HEADER_BYTES {
+        return Err(ParseError::TooLarge);
+    }
     let mut parts = line.split_whitespace();
     let method = parts.next().ok_or(ParseError::Bad(()))?.to_string();
     let target = parts.next().ok_or(ParseError::Bad(()))?;
@@ -116,7 +161,10 @@ fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, ParseError> {
     }
     let mut body = vec![0u8; len];
     if len > 0 {
-        reader.read_exact(&mut body).map_err(|_| ParseError::Io)?;
+        reader
+            .into_inner()
+            .read_exact(&mut body)
+            .map_err(|_| ParseError::Io)?;
     }
     Ok(HttpRequest {
         method,
@@ -153,7 +201,7 @@ pub struct HttpServer {
 
 impl HttpServer {
     fn authorized(&self, req: &HttpRequest) -> bool {
-        if self.token.is_empty() {
+        if !valid_token(&self.token) {
             return false;
         }
         let Some(value) = req.headers.get("authorization") else {
@@ -254,14 +302,18 @@ impl HttpServer {
     /// Serves until `shutdown` is set. `listener` must already be bound to loopback.
     pub fn serve(self, listener: TcpListener, shutdown: Arc<AtomicBool>) -> io::Result<()> {
         listener.set_nonblocking(true)?;
+        let slots = Arc::new(());
         while !shutdown.load(Ordering::SeqCst) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
-                    let _ = stream.set_nonblocking(false);
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+                    let Some(slot) = acquire_slot(&slots) else {
+                        continue;
+                    };
+                    stream.set_nonblocking(false)?;
                     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
                     let server = self.clone();
-                    std::thread::spawn(move || {
+                    let _ = std::thread::Builder::new().spawn(move || {
+                        let _slot = slot;
                         let _ = server.handle(&mut stream);
                     });
                 }
@@ -312,6 +364,42 @@ mod tests {
             );
         }
         assert!(resolve_loopback("not an address").is_err());
+    }
+
+    #[test]
+    fn oversized_unterminated_lines_are_bounded() {
+        for prefix in ["", "GET / HTTP/1.1\r\nX: "] {
+            let input = prefix.as_bytes().chain(io::repeat(b'a').take(1024 * 1024));
+            assert!(matches!(parse_request(input), Err(ParseError::TooLarge)));
+        }
+    }
+
+    #[test]
+    fn expired_request_budget_cannot_be_renewed() {
+        let deadline = Instant::now() - Duration::from_millis(1);
+        assert_eq!(
+            remaining_time(deadline).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+    }
+
+    #[test]
+    fn worker_capacity_returns_on_drop() {
+        let slots = Arc::new(());
+        let mut held: Vec<_> = (0..MAX_CONNECTIONS)
+            .map(|_| acquire_slot(&slots).unwrap())
+            .collect();
+        assert!(acquire_slot(&slots).is_none());
+        held.pop();
+        assert!(acquire_slot(&slots).is_some());
+    }
+
+    #[test]
+    fn token_format() {
+        assert!(valid_token("0123456789abcdef"));
+        for suffix in [" ", "\r\n", "é"] {
+            assert!(!valid_token(&format!("0123456789abcdef{suffix}")));
+        }
     }
 
     #[test]

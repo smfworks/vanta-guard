@@ -23,31 +23,40 @@ Vanta Guard sits between the Vanta control plane (`vanta-prime`) and its executi
 
 ## Quickstart
 
-``bash
+Build with Rust 1.88 or later. On Unix, start the daemon with the default auto-deny backend.
+
+```bash
 cargo build --release
 export VANTA_GUARD_TOKEN="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+./target/release/vanta-guard serve
+```
 
-# Start the daemon (fail-closed auto-deny prompts)
-./target/release/vanta-guard serve --socket "${XDG_RUNTIME_DIR:-/tmp}/vanta-guard/guard.sock"
+On Windows, use PowerShell.
 
-# Or ask on the terminal
-./target/release/vanta-guard serve --prompt tui --timeout-secs 60
+```powershell
+cargo build --release
+$bytes = New-Object byte[] 32
+$rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+$rng.GetBytes($bytes)
+$rng.Dispose()
+$env:VANTA_GUARD_TOKEN = [Convert]::ToBase64String($bytes)
+.\target\release\vanta-guard.exe serve
+```
 
-# Or show the native overlay when a desktop is available
-./target/release/vanta-guard serve --prompt auto --timeout-secs 60
+For interactive prompts, add `--prompt tui --timeout-secs 60` or use `--prompt auto` for a desktop overlay when available. Run commands in a second terminal with the same token. In PowerShell use `.\target\release\vanta-guard.exe` for the executable.
 
-# Operate it
-vanta-guard doctor
-vanta-guard status
-vanta-guard halt --reason "unexpected activity"
-vanta-guard resume
-vanta-guard log --since 1h --addon vanta-desk
-vanta-guard audit verify
-``
+```bash
+./target/release/vanta-guard doctor
+./target/release/vanta-guard status
+./target/release/vanta-guard halt --reason "unexpected activity"
+./target/release/vanta-guard resume
+./target/release/vanta-guard log --since 1h --addon vanta-desk
+./target/release/vanta-guard audit verify
+```
 
 Send an approval request over loopback HTTP:
 
-``bash
+```bash
 curl -s http://127.0.0.1:18791/healthz
 
 curl -s http://127.0.0.1:18791/rpc \
@@ -67,7 +76,7 @@ curl -s http://127.0.0.1:18791/rpc \
       "arguments": {"count": 14}
     }
   }'
-``
+```
 
 ## CLI
 
@@ -86,14 +95,14 @@ curl -s http://127.0.0.1:18791/rpc \
 
 ## Architecture
 
-``
+```
 vanta-prime ──guard.approve──▶ vanta-guard daemon
                                  │  kill switch ─▶ ABORT_TASK
                                  │  session grant ─▶ ALLOW_SESSION
                                  │  PromptBackend (auto-deny | terminal | Wayland/X11 overlay)
                                  ▼
                                decision ──▶ SHA-256 hash-chained SQLite audit log
-``
+```
 
 Workspace crates:
 
@@ -105,8 +114,8 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/PROTOCOL.md](docs/PRO
 ## Security model
 
 - The HTTP listener refuses any non-loopback bind address, and refuses connections from non-loopback peers.
-- `POST /rpc` requires `Authorization: Bearer <token>` from `VANTA_GUARD_TOKEN` (or the variable named by `--token-env`). The comparison is constant time. The daemon refuses to start without a token of at least 16 characters. `GET /healthz` needs no token and never returns it.
-- The Unix socket is created with mode `0600`, so only the owning user can connect. Access control there relies on filesystem permissions.
+- `POST /rpc` requires `Authorization: Bearer <token>` from `VANTA_GUARD_TOKEN` (or the variable named by `--token-env`). The comparison is constant time. The daemon refuses to start without a token of at least 16 visible ASCII characters without whitespace. `GET /healthz` needs no token and never returns it.
+- For optional Unix discovery, pass `--socket "${XDG_RUNTIME_DIR:?}/vanta-guard/guard.sock"` to `serve`. Discovery requires a private, user-owned runtime directory. Explicit socket paths must be absolute and use a private, user-owned parent directory (mode `0700`). The daemon creates the socket with mode `0600`. Both ends require matching peer user IDs. Use HTTP where peer credentials are unavailable.
 - The audit database and its WAL files are set to mode `0600` on Unix.
 - Text shown in the terminal prompt is stripped of control characters so request content cannot inject terminal escape sequences.
 - The hash chain detects accidental damage and naive edits. It does not stop an attacker who can rewrite the whole database and recompute every hash. Run Vanta Guard as a separate user-owned daemon, and do not give agents write access to its audit database.

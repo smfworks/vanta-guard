@@ -235,12 +235,10 @@ pub fn wrap(text: &str, cols: usize, max_lines: usize) -> Vec<String> {
             break;
         }
     }
-    if truncated {
-        if let Some(last) = lines.last_mut() {
-            let mut s: String = last.chars().take(cols.saturating_sub(4)).collect();
-            s.push_str(" ...");
-            *last = s;
-        }
+    if truncated && let Some(last) = lines.last_mut() {
+        let mut s: String = last.chars().take(cols.saturating_sub(4)).collect();
+        s.push_str(" ...");
+        *last = s;
     }
     lines
 }

@@ -182,7 +182,8 @@ fn rpc(target: &DaemonTarget, method: &str, params: Value) -> Result<Value, Stri
         let path = target
             .socket
             .clone()
-            .unwrap_or_else(vanta_guard_core::uds::default_socket_path);
+            .or_else(vanta_guard_core::uds::default_socket_path)
+            .unwrap_or_default();
         if path.exists() {
             match vanta_guard_core::uds::call_socket(&path, &request) {
                 Ok(v) => return unwrap_rpc(v),
@@ -245,7 +246,9 @@ fn doctor(
         .filter(|(s, _)| *s == 200)
         .and_then(|(_, b)| serde_json::from_str::<Value>(&b).ok());
     #[cfg(unix)]
-    let socket_path = socket.unwrap_or_else(vanta_guard_core::uds::default_socket_path);
+    let socket_path = socket
+        .or_else(vanta_guard_core::uds::default_socket_path)
+        .unwrap_or_default();
     #[cfg(not(unix))]
     let socket_path = socket.unwrap_or_default();
     #[cfg(unix)]
@@ -389,8 +392,10 @@ fn serve(
             "{token_env} is not set; refusing to start without a bearer token"
         ));
     };
-    if token.len() < 16 {
-        return fail(format!("{token_env} must be at least 16 characters"));
+    if !vanta_guard_core::http::valid_token(&token) {
+        return fail(format!(
+            "{token_env} must be at least 16 visible ASCII characters without spaces"
+        ));
     }
     let db = audit_db.unwrap_or_else(default_audit_db);
     let audit = match AuditLog::open(&db) {

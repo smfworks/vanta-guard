@@ -1,7 +1,7 @@
 //! Policy and session engine: kill switch, session grants, timeouts, and audit recording.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -112,7 +112,6 @@ pub struct GuardEngine {
     config: GuardConfig,
     halted: AtomicBool,
     halt_info: RwLock<(Option<String>, Option<String>)>,
-    halt_epoch: AtomicU64,
     grants: Mutex<HashMap<SessionKey, Grant>>,
     halt_signal: (Mutex<u64>, Condvar),
     pending: AtomicUsize,
@@ -155,7 +154,6 @@ impl GuardEngine {
             config,
             halted: AtomicBool::new(false),
             halt_info: RwLock::new((None, None)),
-            halt_epoch: AtomicU64::new(0),
             grants: Mutex::new(HashMap::new()),
             halt_signal: (Mutex::new(0), Condvar::new()),
             pending: AtomicUsize::new(0),
@@ -288,7 +286,13 @@ impl GuardEngine {
         });
         self.audit.append(&e)?;
 
-        let epoch = self.halt_epoch.load(Ordering::SeqCst);
+        // Serialize authorization and grant changes with both state transitions.
+        let transition = self
+            .halt_signal
+            .0
+            .lock()
+            .map_err(|_| GuardError::Poisoned)?;
+        let epoch = *transition;
         if self.is_halted() {
             let state = self.halt_state()?;
             return self.finish(
@@ -311,15 +315,21 @@ impl GuardEngine {
             );
         }
 
+        drop(transition);
         let timeout = Duration::from_secs(timeout_secs);
         self.pending.fetch_add(1, Ordering::SeqCst);
         let outcome = {
             let _pending = PendingGuard(&self.pending);
-            self.prompt_with_halt(&req, timeout)
+            self.prompt_with_halt(&req, timeout, epoch)
         };
 
+        let transition = self
+            .halt_signal
+            .0
+            .lock()
+            .map_err(|_| GuardError::Poisoned)?;
         // A halt that happened while the prompt was open wins over any answer.
-        if self.is_halted() || self.halt_epoch.load(Ordering::SeqCst) != epoch {
+        if self.is_halted() || *transition != epoch {
             let state = self.halt_state()?;
             return self.finish(
                 &req,
@@ -332,7 +342,7 @@ impl GuardEngine {
 
         match outcome {
             Some(PromptOutcome::Answered { decision, reason }) => {
-                if decision == Decision::AllowSession {
+                let pending_grant = if decision == Decision::AllowSession {
                     let granted_at = crate::audit::now_rfc3339();
                     let expires = self.config.session_ttl.map(|ttl| {
                         let at = Utc::now()
@@ -340,29 +350,33 @@ impl GuardEngine {
                         (Instant::now() + ttl, rfc3339(at))
                     });
                     let expires_at = expires.as_ref().map(|(_, s)| s.clone());
-                    self.grants
-                        .lock()
-                        .map_err(|_| GuardError::Poisoned)?
-                        .insert(
-                            key.clone(),
-                            Grant {
-                                granted_at: granted_at.clone(),
-                                expires,
-                            },
-                        );
+                    let grant = Grant {
+                        granted_at: granted_at.clone(),
+                        expires,
+                    };
                     let mut g = Self::request_entry(&req, EventType::SessionGrant);
                     g.decision = Some(Decision::AllowSession.as_str().to_string());
                     g.payload =
                         json!({"scope": key, "granted_at": granted_at, "expires_at": expires_at});
                     self.audit.append(&g)?;
-                }
-                self.finish(
+                    Some(grant)
+                } else {
+                    None
+                };
+                let response = self.finish(
                     &req,
                     decision,
                     Via::Prompt,
                     clean_reason(reason, "answered at prompt"),
                     json!({"backend": self.backend.name()}),
-                )
+                )?;
+                if let Some(grant) = pending_grant {
+                    self.grants
+                        .lock()
+                        .map_err(|_| GuardError::Poisoned)?
+                        .insert(key, grant);
+                }
+                Ok(response)
             }
             Some(PromptOutcome::TimedOut) | None => self.finish(
                 &req,
@@ -382,7 +396,13 @@ impl GuardEngine {
     }
 
     /// Runs the backend on a worker thread and waits for the answer, the deadline, or a halt.
-    fn prompt_with_halt(&self, req: &ApprovalRequest, timeout: Duration) -> Option<PromptOutcome> {
+    fn prompt_with_halt(
+        &self,
+        req: &ApprovalRequest,
+        timeout: Duration,
+        epoch: u64,
+    ) -> Option<PromptOutcome> {
+        let deadline = Instant::now() + timeout;
         let (tx, rx) = std::sync::mpsc::channel();
         let backend = Arc::clone(&self.backend);
         let owned = req.clone();
@@ -393,21 +413,20 @@ impl GuardEngine {
                 backend.prompt_until(&owned, timeout, &|| worker_cancel.load(Ordering::SeqCst))
             }))
             .unwrap_or_else(|_| PromptOutcome::Unavailable("prompt backend panicked".to_string()));
-            let _ = tx.send(result);
+            let _ = tx.send((Instant::now(), result));
         });
 
-        let deadline = Instant::now() + timeout;
         let (lock, cv) = &self.halt_signal;
         let mut guard = lock.lock().ok()?;
         loop {
-            if let Ok(outcome) = rx.try_recv() {
+            if let Ok((answered_at, outcome)) = rx.try_recv() {
                 // An answer that arrives after the deadline does not count.
-                if Instant::now() > deadline + Duration::from_millis(50) {
+                if answered_at >= deadline {
                     return None;
                 }
                 return Some(outcome);
             }
-            if self.is_halted() {
+            if *guard != epoch || self.is_halted() {
                 cancelled.store(true, Ordering::SeqCst);
                 return None;
             }
@@ -424,6 +443,11 @@ impl GuardEngine {
 
     /// Engages the kill switch, revokes all session grants, and logs the event.
     pub fn halt(&self, reason: Option<String>) -> Result<HaltState, GuardError> {
+        let mut transition = self
+            .halt_signal
+            .0
+            .lock()
+            .map_err(|_| GuardError::Poisoned)?;
         let reason = clean_reason(reason, "halted by operator");
         let since = crate::audit::now_rfc3339();
         // Persist first so a crash right after halt still restarts halted.
@@ -434,23 +458,16 @@ impl GuardEngine {
         let already = self.halted.swap(true, Ordering::SeqCst);
         {
             let mut info = self.halt_info.write().map_err(|_| GuardError::Poisoned)?;
-            if !already {
-                *info = (Some(reason.clone()), Some(since.clone()));
-            }
+            *info = (Some(reason.clone()), Some(since.clone()));
         }
-        self.halt_epoch.fetch_add(1, Ordering::SeqCst);
         let revoked = {
             let mut grants = self.grants.lock().map_err(|_| GuardError::Poisoned)?;
             let n = grants.len();
             grants.clear();
             n
         };
-        {
-            let (lock, cv) = &self.halt_signal;
-            let mut g = lock.lock().map_err(|_| GuardError::Poisoned)?;
-            *g += 1;
-            cv.notify_all();
-        }
+        *transition += 1;
+        self.halt_signal.1.notify_all();
         let mut e = NewEntry::new(EventType::Halt);
         e.payload = json!({"reason": reason, "already_halted": already, "revoked_grants": revoked});
         self.audit.append(&e)?;
@@ -460,6 +477,11 @@ impl GuardEngine {
 
     /// Releases the kill switch. Session grants are not restored.
     pub fn resume(&self, reason: Option<String>) -> Result<HaltState, GuardError> {
+        let _transition = self
+            .halt_signal
+            .0
+            .lock()
+            .map_err(|_| GuardError::Poisoned)?;
         // Persist the release before clearing memory; if it fails, stay halted.
         let at = crate::audit::now_rfc3339();
         self.audit.save_guard_state(false, None, &at)?;
@@ -476,6 +498,11 @@ impl GuardEngine {
 
     /// Clears session grants, optionally restricted to one task. Returns the number removed.
     pub fn clear_sessions(&self, task_id: Option<&str>) -> Result<usize, GuardError> {
+        let _transition = self
+            .halt_signal
+            .0
+            .lock()
+            .map_err(|_| GuardError::Poisoned)?;
         let removed = {
             let mut grants = self.grants.lock().map_err(|_| GuardError::Poisoned)?;
             let before = grants.len();
