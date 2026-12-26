@@ -295,3 +295,53 @@ fn concurrent_requests_keep_the_chain_valid() {
     assert!(r.valid, "{r:?}");
     assert_eq!(r.entries, 80);
 }
+
+#[test]
+fn failed_grant_or_decision_write_never_publishes_a_grant() {
+    for event in ["session_grant", "decision"] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("audit.db");
+        let audit = Arc::new(AuditLog::open(&db).unwrap());
+        rusqlite::Connection::open(&db).unwrap().execute_batch(&format!("CREATE TRIGGER reject_event BEFORE INSERT ON audit_log WHEN NEW.event_type='{event}' BEGIN SELECT RAISE(ABORT,'write failed'); END;")).unwrap();
+        let mock = Arc::new(MockPromptBackend::new());
+        mock.push_decision(Decision::AllowSession);
+        let engine = GuardEngine::new(audit, mock, GuardConfig::default());
+        assert!(engine.approve(request("task", "tool")).is_err());
+        assert!(engine.session_grants().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn halt_then_immediate_resume_invalidates_pending_session_answer() {
+    let mock = Arc::new(MockPromptBackend::new());
+    mock.push_delayed(Duration::from_millis(500), Decision::AllowSession);
+    let (engine, _) = engine_with(mock, 5);
+    std::thread::scope(|scope| {
+        let approval = scope.spawn(|| engine.approve(request("task", "tool")).unwrap());
+        let start = Instant::now();
+        while engine.status().unwrap().pending_prompts == 0 {
+            assert!(start.elapsed() < Duration::from_secs(3));
+            std::thread::yield_now();
+        }
+        engine.halt(None).unwrap();
+        engine.resume(None).unwrap();
+        assert_eq!(approval.join().unwrap().decision, Decision::AbortTask);
+        assert!(engine.session_grants().unwrap().is_empty());
+    });
+}
+
+#[test]
+fn concurrent_transitions_agree_with_persisted_state_and_event_order() {
+    let (engine, audit) = engine_with(Arc::new(AutoDenyBackend), 5);
+    for _ in 0..32 {
+        std::thread::scope(|scope| {
+            scope.spawn(|| engine.halt(None).unwrap());
+            scope.spawn(|| engine.resume(None).unwrap());
+        });
+        assert_eq!(
+            engine.is_halted(),
+            audit.load_guard_state().unwrap().unwrap().halted
+        );
+        assert_eq!(engine.is_halted(), events(&audit).last().unwrap() == "halt");
+    }
+}

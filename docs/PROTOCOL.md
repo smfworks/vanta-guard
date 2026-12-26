@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | Loopback HTTP | `POST http://127.0.0.1:18791/rpc` | `Authorization: Bearer <token>` |
 | Loopback HTTP | `GET http://127.0.0.1:18791/healthz` | none |
-| Unix domain socket (Unix only) | newline-delimited JSON-RPC, one request per line | socket mode `0600` |
+| Unix domain socket (Unix only) | newline-delimited JSON-RPC, one request per line | private user-owned directory, socket mode `0600`, matching peer user IDs |
 
 Requests and responses use JSON-RPC 2.0:
 

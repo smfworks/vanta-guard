@@ -14,6 +14,9 @@ pub fn http_request(
     token: Option<&str>,
     body: Option<&serde_json::Value>,
 ) -> Result<(u16, String), String> {
+    if token.is_some_and(|t| !crate::http::valid_token(t)) {
+        return Err("invalid bearer token".into());
+    }
     let addr = resolve_loopback(bind).map_err(|e| e.to_string())?;
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
         .map_err(|e| format!("cannot connect to {addr}: {e}"))?;

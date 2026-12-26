@@ -114,7 +114,7 @@ fn run(request: &ApprovalRequest, timeout: Duration, cancelled: CancelCheck<'_>)
         // X11 TrueColor on little-endian hosts uses B, G, R, X byte order, same as the frame bytes.
         let mut data = frame.to_le_bytes();
         if conn.setup().image_byte_order == x11rb::protocol::xproto::ImageOrder::MSB_FIRST {
-            for px in data.chunks_exact_mut(4) {
+            for px in data.as_chunks_mut::<4>().0 {
                 px.reverse();
             }
         }

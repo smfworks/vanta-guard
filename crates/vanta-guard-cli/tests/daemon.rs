@@ -59,7 +59,8 @@ fn spawn(
         cmd.env("VANTA_GUARD_TOKEN", t);
     }
     #[cfg(unix)]
-    cmd.arg("--socket").arg(dir.path().join("guard.sock"));
+    cmd.arg("--socket")
+        .arg(dir.path().join("private/guard.sock"));
     (cmd.spawn().unwrap(), dir, db, bind)
 }
 
@@ -88,7 +89,7 @@ fn start(extra: &[&str], token: Option<&str>) -> Result<Daemon, String> {
     let (mut child, dir, db, bind) = spawn(extra, token, Stdio::null());
     wait_ready(&mut child, &bind)?;
     #[cfg(unix)]
-    let socket = dir.path().join("guard.sock");
+    let socket = dir.path().join("private/guard.sock");
     Ok(Daemon {
         child,
         bind,
@@ -421,7 +422,8 @@ impl Restartable {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         #[cfg(unix)]
-        cmd.arg("--socket").arg(dir.path().join("guard.sock"));
+        cmd.arg("--socket")
+            .arg(dir.path().join("private/guard.sock"));
         let mut child = cmd.spawn().unwrap();
         wait_ready(&mut child, &bind).unwrap();
         Self {
@@ -442,7 +444,7 @@ impl Restartable {
         let _ = self.child.kill();
         let _ = self.child.wait();
         #[cfg(unix)]
-        let _ = std::fs::remove_file(self._dir.path().join("guard.sock"));
+        let _ = std::fs::remove_file(self._dir.path().join("private/guard.sock"));
     }
 
     fn restart(&mut self, extra: &[&str]) {
@@ -465,7 +467,8 @@ impl Restartable {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         #[cfg(unix)]
-        cmd.arg("--socket").arg(self._dir.path().join("guard.sock"));
+        cmd.arg("--socket")
+            .arg(self._dir.path().join("private/guard.sock"));
         let mut child = cmd.spawn().unwrap();
         wait_ready(&mut child, &bind).unwrap();
         self.child = child;
